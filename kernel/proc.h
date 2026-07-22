@@ -104,4 +104,6 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int sandbox_mask;          // 拒绝执行的系统调用屏蔽位掩码
+  char allowed_path[128];    // 沙盒允许放行的唯一路径白名单
 };

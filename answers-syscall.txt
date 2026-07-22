@@ -1,0 +1,17 @@
+1. 观察回溯输出，哪个函数调用了 syscall？
+答：usertrap。当用户态程序执行 ecall 触发系统调用异常时，硬件会跳转到内核的陷阱处理程序，由 kernel/trap.c 中的 usertrap() 函数识别出系统调用异常后调用 syscall()。
+
+2. p->trapframe->a7 的值是什么，它的值代表什么？
+答：值是 7（十六进制 0x7）。这个值代表系统调用号（System Call Number），在 xv6 中 7 对应的是 SYS_exec。这说明第一个启动的用户进程 init 正在通过 exec 系统调用加载初始化程序。
+
+3. CPU 之前处于什么模式（特权级）？
+答：用户模式（User Mode / U-mode）。通过查看 $sstatus 寄存器的 SPP (Supervisor Previous Privilege) 位，该位为 0，表明在陷入 Supervisor 模式之前 CPU 运行在用户态。
+
+4. 内核发生 Panic 时的汇编指令是什么？哪个寄存器对应变量 num？
+答：对应的汇编指令是 lw a5,0(zero)。寄存器 a5 对应变量 num。
+
+5. 为什么内核会崩溃？地址 0 是否映射在内核地址空间中？这是否通过 scause 的数值得到了确认？
+答：因为地址 0 是一个非法指针（空指针）。在 xv6 的内核地址空间中，地址 0 并没有建立任何虚拟地址映射（没有对应的页表项 PTE）。轴打印出的 scause=0xd 代表 Load Page Fault（读缺页错误），这直接确认了 CPU 在尝试从一个未映射的非法地址加载数据时触发了页面异常。
+
+6. 内核慌乱（Panic）时，正在运行的进程叫什么名字？它的进程ID（PID）是什么？
+答：进程名字是 "init"，它的进程 ID (pid) 是 1。这是系统启动时由内核手动拉起的第一个用户态进程。

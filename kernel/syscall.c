@@ -101,6 +101,7 @@ extern uint64 sys_unlink(void);
 extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
+extern uint64 sys_interpose(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -126,7 +127,9 @@ static uint64 (*syscalls[])(void) = {
 [SYS_link]    sys_link,
 [SYS_mkdir]   sys_mkdir,
 [SYS_close]   sys_close,
+[SYS_interpose]   sys_interpose,
 };
+
 
 void
 syscall(void)
@@ -136,8 +139,31 @@ syscall(void)
 
   num = p->trapframe->a7;
   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
-    // Use num to lookup the system call function for num, call it,
-    // and store its return value in p->trapframe->a0
+    
+    // 🔍 检查系统调用是否被沙盒掩码拦截
+    if(p->sandbox_mask & (1 << num)) {
+      int allow = 0;
+
+      // 💡 针对 open (SYS_open) 或 exec (SYS_exec) 检查路径白名单
+      if(num == SYS_open || num == SYS_exec) {
+        char path[128];
+        // 在 xv6 中，这两个系统调用的路径参数都位于用户态的第 0 个参数位置 (a0)
+        if(argstr(0, path, sizeof(path)) >= 0) {
+          // 如果提取到的路径和白名单路径完全一致，则将其标记为允许通过
+          if(strncmp(path, p->allowed_path, sizeof(path)) == 0) {
+            allow = 1;
+          }
+        }
+      }
+
+      // 如果未通过白名单验证，直接拦截并报错返回 -1
+      if(!allow) {
+        p->trapframe->a0 = -1;
+        return;
+      }
+    }
+
+    // 放行或正常的系统调用执行
     p->trapframe->a0 = syscalls[num]();
   } else {
     printf("%d %s: unknown sys call %d\n",

@@ -105,3 +105,22 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_interpose(void)
+{
+  int mask;
+  struct proc *p = myproc();
+
+  // 获取第一个整数参数：mask
+  argint(0, &mask);
+
+  // 获取第二个字符串参数：存储到当前进程的 allowed_path 中
+  if(argstr(1, p->allowed_path, sizeof(p->allowed_path)) < 0) {
+    return -1;
+  }
+
+  p->sandbox_mask = mask;
+
+  return 0;
+}

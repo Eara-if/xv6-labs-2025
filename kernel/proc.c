@@ -99,6 +99,7 @@ allocpid()
   nextpid = nextpid + 1;
   release(&pid_lock);
 
+
   return pid;
 }
 
@@ -124,6 +125,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  
+  p->sandbox_mask = 0;
+  p->allowed_path[0] = '\0';
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -272,6 +276,10 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+
+  // 子进程继承父进程的沙盒配置
+  np->sandbox_mask = p->sandbox_mask;
+  safestrcpy(np->allowed_path, p->allowed_path, sizeof(np->allowed_path));
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
