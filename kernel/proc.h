@@ -104,4 +104,6 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  // 在 struct proc 结构体内添加：
+  struct usyscall *usyscall;  // 共享给用户态只读的 usyscall 结构体指针
 };

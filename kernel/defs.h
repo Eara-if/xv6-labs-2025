@@ -66,6 +66,11 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void*           alloc_superpage(void);
+void            free_superpage(void *);
+void*           superalloc(void);
+void            superfree(void *);
+int             demote_superpage(pagetable_t, uint64);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -185,6 +190,13 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+void            vmprint(pagetable_t);
+int             demote_superpage(pagetable_t pagetable, uint64 va);
+// kernel/defs.h
+int             mappages_super(pagetable_t, uint64, uint64, uint64, int);
+pte_t*          walk_super(pagetable_t, uint64, int);
+pte_t*          walk_level(pagetable_t, uint64, int, int *);
+
 #if defined(LAB_PGTBL) || defined(SOL_MMAP)
 void            vmprint(pagetable_t);
 #endif

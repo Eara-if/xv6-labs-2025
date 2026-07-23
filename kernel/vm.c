@@ -101,12 +101,13 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
-      pagetable = (pagetable_t)PTE2PA(*pte);
-#ifdef LAB_PGTBL
+      // 1. 先判断是不是叶子节点（超级页）
+      // PTE_LEAF(*pte) 即 (*pte & (PTE_R | PTE_W | PTE_X)) != 0
       if(PTE_LEAF(*pte)) {
-        return pte;
+        return pte; // 如果是大页，直接返回 L1/L2 级的 pte 指针
       }
-#endif
+      // 2. 如果不是叶子节点，说明指向下一级页表，才更新 pagetable 继续往下走
+      pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
       if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
         return 0;
@@ -117,6 +118,34 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   return &pagetable[PX(0, va)];
 }
 
+// 增加一个 level_out 参数（如果传 NULL 则忽略）
+pte_t *
+walk_level(pagetable_t pagetable, uint64 va, int alloc, int *level_out)
+{
+  if(va >= MAXVA)
+    panic("walk");
+
+  for(int level = 2; level > 0; level--) {
+    pte_t *pte = &pagetable[PX(level, va)];
+    if(*pte & PTE_V) {
+      // 如果遇到了叶子节点（超级页）
+      if(PTE_LEAF(*pte)) {
+        if(level_out) *level_out = level; // 输出当前层级（比如 1 代表 2MB 页）
+        return pte;
+      }
+      pagetable = (pagetable_t)PTE2PA(*pte);
+    } else {
+      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+        return 0;
+      memset(pagetable, 0, PGSIZE);
+      *pte = PA2PTE(pagetable) | PTE_V;
+    }
+  }
+  if(level_out) *level_out = 0; // 0 代表普通的 4KB 页
+  return &pagetable[PX(0, va)];
+}
+
+
 // Look up a virtual address, return the physical address,
 // or 0 if not mapped.
 // Can only be used to look up user pages.
@@ -125,28 +154,30 @@ walkaddr(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
   uint64 pa;
+  int level; // 用于接收是几级页表
 
   if(va >= MAXVA)
     return 0;
 
-  pte = walk(pagetable, va, 0);
+  // 使用你已经写好的 walk_level
+  pte = walk_level(pagetable, va, 0, &level);
   if(pte == 0)
     return 0;
   if((*pte & PTE_V) == 0)
     return 0;
   if((*pte & PTE_U) == 0)
     return 0;
+    
   pa = PTE2PA(*pte);
+  
+  // 如果当前是超级页 (level == 1)，必须补上大页内部的偏移量！
+  if(level == 1) {
+    pa += (va % SUPERPGSIZE);
+  }
+  
   return pa;
 }
 
-
-#if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
-void
-vmprint(pagetable_t pagetable) {
-  // your code here
-}
-#endif
 
 
 
@@ -217,27 +248,48 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
-  int sz = PGSIZE;
+  int level;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages*PGSIZE; a += sz){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  uint64 end_va = va + npages * PGSIZE;
+
+  for(a = va; a < end_va; ){
+    if((pte = walk_level(pagetable, a, 0, &level)) == 0) {
+      a += PGSIZE;
       continue;
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
-    sz = PGSIZE;
-    if(PTE_FLAGS(*pte) == PTE_V)
-      panic("uvmunmap: not a leaf");
-    if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
     }
-    *pte = 0;
+    if((*pte & PTE_V) == 0) {
+      a += PGSIZE;
+      continue;
+    }
+
+    if(level == 1) { // 遇到 2MB 超级页
+      // 如果需要整块释放 2MB
+      if((a % SUPERPGSIZE == 0) && (end_va - a >= SUPERPGSIZE)) {
+        if(do_free){
+          uint64 pa = PTE2PA(*pte);
+          superfree((void*)pa);
+        }
+        *pte = 0;
+        a += SUPERPGSIZE;
+      } else {
+        // 如果是部分释放（非 2MB 对齐或不足 2MB），触发降级
+        if(demote_superpage(pagetable, a) < 0)
+          panic("uvmunmap: demote failed");
+        // 降级后重新循环，此时 walk_level 会看到 level == 0
+      }
+    } else { // 4KB 普通页
+      if(do_free){
+        uint64 pa = PTE2PA(*pte);
+        kfree((void*)pa);
+      }
+      *pte = 0;
+      a += PGSIZE;
+    }
   }
 }
-
 
 // Allocate PTEs and physical memory to grow process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
@@ -246,29 +298,80 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
-  int sz;
 
   if(newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
-    sz = PGSIZE;
+  for(a = oldsz; a < newsz; ){
+    // 满足 2MB 对齐，且剩余空间 >= 2MB 时，优先分配超级页
+    if((a % SUPERPGSIZE == 0) && (a + SUPERPGSIZE <= newsz)){
+      mem = superalloc();
+      if(mem != 0){
+        if(mappages_super(pagetable, a, SUPERPGSIZE, (uint64)mem, PTE_R|PTE_U|xperm) == 0){
+          a += SUPERPGSIZE;
+          continue;
+        }
+        superfree(mem); // 映射失败归还
+      }
+    }
+
+    // 普通 4KB 页分配
     mem = kalloc();
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
-#ifndef LAB_SYSCALL
-    memset(mem, 0, sz);
- #endif
-    if(mappages(pagetable, a, sz, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+    memset(mem, 0, PGSIZE);
+    if(mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+    a += PGSIZE;
   }
   return newsz;
+}
+// 将这个函数添加在 vm.c 中
+int
+mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
+{
+  uint64 a, last;
+
+  if((va % SUPERPGSIZE) != 0)
+    panic("mappages_super: va not aligned");
+  if((size % SUPERPGSIZE) != 0)
+    panic("mappages_super: size not aligned");
+
+  a = va;
+  last = va + size - SUPERPGSIZE;
+
+  for(;;){
+    // 1. 定位 Level 2 PTE
+    pte_t *pte2 = &pagetable[PX(2, a)];
+    if((*pte2 & PTE_V) == 0) {
+      pagetable_t l1 = (pagetable_t)kalloc();
+      if(l1 == 0) return -1;
+      memset(l1, 0, PGSIZE);
+      *pte2 = PA2PTE(l1) | PTE_V;
+    }
+    
+    // 2. 获取 L1 页表并写入超级页叶子节点
+    pagetable_t l1 = (pagetable_t)PTE2PA(*pte2);
+    pte_t *pte1 = &l1[PX(1, a)];
+
+    if(*pte1 & PTE_V)
+      panic("mappages_super: remap");
+
+    *pte1 = PA2PTE(pa) | perm | PTE_V;
+
+    if(a == last)
+      break;
+    a += SUPERPGSIZE;
+    pa += SUPERPGSIZE;
+  }
+  
+  return 0;
 }
 
 // Deallocate user pages to bring the process size from oldsz to
@@ -333,28 +436,48 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uint64 pa, i;
   uint flags;
   char *mem;
-  int szinc = PGSIZE;
+  int level;
 
-  for(i = 0; i < sz; i += szinc){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;
-    if((*pte & PTE_V) == 0) {
-      continue;
-    }
-    szinc = PGSIZE;
+  for(i = 0; i < sz; ){
+    if((pte = walk_level(old, i, 0, &level)) == 0)
+      panic("uvmcopy: pte should exist");
+    if((*pte & PTE_V) == 0)
+      panic("uvmcopy: page not present");
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+
+    // ================= 1. 父进程是 2MB 超级页 (Level 1) =================
+    if(level == 1) {
+      mem = superalloc(); // 分配全新的 2MB 物理页
+      if(mem == 0)
+        goto err;
+
+      memmove(mem, (char*)pa, SUPERPGSIZE); // 深拷贝 2MB 数据
+
+      if(mappages_super(new, i, SUPERPGSIZE, (uint64)mem, flags) < 0){
+        superfree(mem);
+        goto err;
+      }
+
+      i += SUPERPGSIZE; // 步长跨越 2MB
+      continue;
+    }
+
+    // ================= 2. 普通 4KB 页 (Level 0) =================
     if((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+    if(mappages(new, i, PGSIZE, (uint64)mem, flags) < 0){
       kfree(mem);
       goto err;
     }
+
+    i += PGSIZE; // 步长跨越 4KB
   }
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
@@ -456,8 +579,13 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
+    
+    // 补全 vmfault 支持懒加载
+    if(pa0 == 0) {
+      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
+        return -1;
+    }
+
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
@@ -485,7 +613,6 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
     return -1;
   }
 }
-
 
 
 
@@ -529,6 +656,73 @@ ismapped(pagetable_t pagetable, uint64 va) {
   return 0;
 }
 
+
+void
+vmprint_level(pagetable_t pagetable, int level)
+{
+  // 遍历当前页表的 512 个 PTE
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if(pte & PTE_V){ // 只打印有效的 PTE
+      uint64 pa = PTE2PA(pte);
+      
+      // 根据层级打印缩进
+      if(level == 2)
+        printf("..");
+      else if(level == 1)
+        printf(".. ..");
+      else if(level == 0)
+        printf(".. .. ..");
+
+      // 格式要求：%p 打印 64 位十六进制
+      // 这里的 i << (12 + 9 * level) 计算出了该 PTE 对应的虚拟地址范围起始点
+      // 加上 (void*) 显式类型强转
+      printf("%p: pte %p pa %p\n", 
+             (void*)((uint64)i << (12 + 9 * level)), 
+             (void*)pte, 
+             (void*)pa);
+
+      // 如果不是叶子节点，说明指向下一层页表，继续递归
+      if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
+        vmprint_level((pagetable_t)pa, level - 1);
+      }
+    }
+  }
+}
+
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  vmprint_level(pagetable, 2);
+}
+
+int
+demote_superpage(pagetable_t pagetable, uint64 va)
+{
+  int level;
+  pte_t *pte = walk_level(pagetable, va, 0, &level);
+  if(!pte || !(*pte & PTE_V) || level != 1)
+    return -1;
+
+  uint64 pa_super = PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+
+  // 分配一个新的 L0 页表
+  pagetable_t l0 = (pagetable_t)kalloc();
+  if(l0 == 0)
+    return -1;
+  memset(l0, 0, PGSIZE);
+
+  // 填写 512 个 4KB 叶子节点
+  for(int j = 0; j < 512; j++){
+    l0[j] = PA2PTE(pa_super + j * PGSIZE) | flags;
+  }
+
+  // 将 L1 的页表项由超级页叶子节点，修改为指向 L0 页表
+  *pte = PA2PTE(l0) | PTE_V;
+  return 0;
+}
 
 
 #ifdef LAB_PGTBL
