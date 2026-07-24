@@ -68,6 +68,8 @@ sys_pause(void)
   int n;
   uint ticks0;
 
+  backtrace();
+
   argint(0, &n);
   if(n < 0)
     n = 0;
@@ -104,4 +106,31 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  argint(0, &ticks);
+  argaddr(1, &handler);
+
+  struct proc *p = myproc();
+  p->alarm_interval = ticks;
+  p->alarm_handler = (void(*)())handler;
+  p->alarm_ticks = 0;
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+  // 恢复之前保存的用户态 trapframe 寄存器现场
+  memmove(p->trapframe, &p->alarm_tf, sizeof(struct trapframe));
+  p->alarm_handling = 0; // 重置防重入标记
+
+  // 返回原 trapframe 中的 a0，防止系统调用的返回值覆写用户原本的 a0 寄存器
+  return p->trapframe->a0;
 }

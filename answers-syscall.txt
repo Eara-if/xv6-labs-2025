@@ -1,0 +1,20 @@
+1. 哪一个函数调用了 syscall？
+   usertrap（位于 kernel/trap.c）
+
+2. p->trapframe->a7 的值是什么？代表什么含义？
+   0x7（即 7），代表 SYS_exec 系统调用号。
+
+3. CPU 在触发 trap 前处于什么模式？
+   用户态（User mode / U 模式 / 特权级 0）。
+
+4. 内核崩溃处的汇编指令是什么？对应变量 num 的寄存器是哪个？
+   汇编指令：lw a0, 0(zero)（或 lw a2, 0(zero)）
+   对应寄存器：a0（或 a2，取决于 GCC 优化）
+
+5. 内核为什么会崩溃？
+   地址 0 在内核虚拟地址空间中没有映射（属于未映射区域）。
+   scause = 0xd (13) 证实了发生了“读取页面错误（Load Page Fault）”。
+
+6. 崩溃时正在运行的进程名字和 PID 分别是什么？
+   进程名称：initcode（或 init）
+   进程 PID：1

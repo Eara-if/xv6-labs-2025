@@ -81,8 +81,20 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if(which_dev == 2) {
+    if(p->alarm_interval > 0 && !p->alarm_handling) {
+      p->alarm_ticks++;
+      if(p->alarm_ticks >= p->alarm_interval) {
+        p->alarm_ticks = 0;
+        p->alarm_handling = 1;
+        // 1. 备份当前的 trapframe
+        memmove(&p->alarm_tf, p->trapframe, sizeof(struct trapframe));
+        // 2. 修改 epc 指向 alarm_handler，使得 sret 返回用户态时跳转到 handler
+        p->trapframe->epc = (uint64)p->alarm_handler;
+      }
+    }
     yield();
+  }
 
   prepare_return();
 
