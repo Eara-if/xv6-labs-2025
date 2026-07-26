@@ -293,34 +293,79 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // physical memory.
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
+// kernel/vm.c
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    if(flags & PTE_W) {
+      flags = (flags & ~PTE_W) | PTE_COW;
+      *pte = PA2PTE(pa) | flags; // 修改了父进程的 PTE 权限
+    }
+
+    if(mappages(new, i, PGSIZE, pa, flags) != 0){
       goto err;
     }
+
+    inc_ref((void*)pa);
   }
+  
+  sfence_vma(); // <--- 【关键修复】fork 完成后刷新 TLB，确保父进程后续写该页时能正常触发 Trap
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
+}
+
+// kernel/vm.c
+int
+cow_alloc(pagetable_t pagetable, uint64 va)
+{
+  if (va >= MAXVA) return -1;
+  
+  pte_t *pte = walk(pagetable, va, 0);
+  if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    return -1;
+  
+  if ((*pte & PTE_COW) == 0)
+    return -1;
+
+  uint64 pa = PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+
+  flags = (flags | PTE_W) & ~PTE_COW;
+
+  if (get_ref((void*)pa) == 1) {
+    *pte = PA2PTE(pa) | flags;
+    sfence_vma(); // <--- 【关键修复】刷新 TLB，确保 CPU 能感知到 PTE_W 权限的恢复！
+    return 0;
+  }
+
+  char *mem = kalloc();
+  if (mem == 0) {
+    return -1;
+  }
+
+  memmove(mem, (char*)pa, PGSIZE);
+
+  *pte = PA2PTE(mem) | flags;
+  sfence_vma(); // <--- 【关键修复】刷新 TLB！
+
+  kfree((void*)pa);
+
+  return 0;
 }
 
 // mark a PTE invalid for user access.
@@ -339,6 +384,7 @@ uvmclear(pagetable_t pagetable, uint64 va)
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
+// kernel/vm.c
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
@@ -349,19 +395,25 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-  
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+
+    pte = walk(pagetable, va0, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+      return -1;
+
+    // 如果该页当前不可写
+    if((*pte & PTE_W) == 0) {
+      // 只有带 PTE_COW 的页才能进行 COW 分配
+      if(*pte & PTE_COW) {
+        if(cow_alloc(pagetable, va0) < 0)
+          return -1;
+        pte = walk(pagetable, va0, 0); // 重新获取更新后的 pte
+      } else {
+        // 既不可写，又不是 COW 页（比如用户代码段），拒绝对其写入！
         return -1;
       }
     }
 
-    pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if((*pte & PTE_W) == 0)
-      return -1;
-      
+    pa0 = PTE2PA(*pte);
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
@@ -385,11 +437,8 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
   while(len > 0){
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
-        return -1;
-      }
-    }
+    if(pa0 == 0)
+      return -1; // 直接返回 -1，不要掉 vmfault！
     n = PGSIZE - (srcva - va0);
     if(n > len)
       n = len;
@@ -401,7 +450,6 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
   }
   return 0;
 }
-
 // Copy a null-terminated string from user to kernel.
 // Copy bytes to dst from virtual address srcva in a given page table,
 // until a '\0', or max.
