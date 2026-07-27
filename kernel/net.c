@@ -10,19 +10,56 @@
 #include "file.h"
 #include "net.h"
 
+#define MAX_SOCKETS 16
+#define MAX_QUEUE 16
+
+// 接收队列中的单个数据包
+struct rx_pkt {
+  uint32 src_ip;    // 源 IP 地址（主机字节序）
+  uint16 src_port;  // 源端口号（主机字节序）
+  int len;          // Payload 字节长度
+  char *buf;        // 指向保存数据的 kalloc 内存页
+  struct rx_pkt *next;
+};
+
+// 套接字绑定结构
+struct sock {
+  struct spinlock lock;
+  uint16 port;            // 绑定的本地端口号（主机字节序）
+  int used;               // 是否已被 bind 使用
+  struct rx_pkt *head;    // 数据包队列头
+  struct rx_pkt *tail;    // 数据包队列尾
+  int count;              // 当前队列积压的包数量
+};
+
+static struct sock sockets[MAX_SOCKETS];
+static struct spinlock sockets_lock;
+
 // xv6's ethernet and IP addresses
 static uint8 local_mac[ETHADDR_LEN] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
 static uint32 local_ip = MAKE_IP_ADDR(10, 0, 2, 15);
 
 // qemu host's ethernet address.
-static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
+static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x02 };
+
 
 static struct spinlock netlock;
+
 
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  initlock(&sockets_lock, "sockets_lock");
+
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    initlock(&sockets[i].lock, "sock_lock");
+    sockets[i].used = 0;
+    sockets[i].port = 0;
+    sockets[i].head = 0;
+    sockets[i].tail = 0;
+    sockets[i].count = 0;
+  }
 }
 
 
@@ -34,11 +71,37 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
+  argint(0, &port);
 
-  return -1;
+  acquire(&sockets_lock);
+
+  // 1. 检查端口是否已被绑定
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    if (sockets[i].used && sockets[i].port == port) {
+      release(&sockets_lock);
+      return -1; // 端口占用
+    }
+  }
+
+  // 2. 找一个空槽位绑定
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    if (!sockets[i].used) {
+      acquire(&sockets[i].lock);
+      sockets[i].used = 1;
+      sockets[i].port = port;
+      sockets[i].head = 0;
+      sockets[i].tail = 0;
+      sockets[i].count = 0;
+      release(&sockets[i].lock);
+
+      release(&sockets_lock);
+      return 0;
+    }
+  }
+
+  release(&sockets_lock);
+  return -1; // 绑定的套接字数达到上限
 }
 
 //
@@ -49,11 +112,33 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Optional: Your code here.
-  //
+  int port;
+  argint(0, &port);
 
-  return 0;
+  acquire(&sockets_lock);
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    if (sockets[i].used && sockets[i].port == port) {
+      acquire(&sockets[i].lock);
+      sockets[i].used = 0;
+      
+      // 释放队列里尚未被读取的包
+      struct rx_pkt *curr = sockets[i].head;
+      while (curr) {
+        struct rx_pkt *next = curr->next;
+        kfree(curr->buf);
+        kfree((char *)curr);
+        curr = next;
+      }
+      sockets[i].head = sockets[i].tail = 0;
+      sockets[i].count = 0;
+
+      release(&sockets[i].lock);
+      release(&sockets_lock);
+      return 0;
+    }
+  }
+  release(&sockets_lock);
+  return -1;
 }
 
 //
@@ -74,10 +159,77 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport;
+  uint64 src_addr;
+  uint64 sport_addr;
+  uint64 buf_addr;
+  int maxlen;
+
+  struct proc *p = myproc();
+
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  // 1. 寻找匹配的 socket
+  acquire(&sockets_lock);
+  struct sock *target_sock = 0;
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    if (sockets[i].used && sockets[i].port == dport) {
+      target_sock = &sockets[i];
+      break;
+    }
+  }
+
+  if (!target_sock) {
+    release(&sockets_lock);
+    return -1; // 端口未 bind
+  }
+
+  acquire(&target_sock->lock);
+  release(&sockets_lock);
+
+  // 2. 如果队列为空，睡觉挂起
+  while (target_sock->head == 0) {
+    if (p->killed) {
+      release(&target_sock->lock);
+      return -1;
+    }
+    sleep(target_sock, &target_sock->lock);
+  }
+
+  // 3. 出队
+  struct rx_pkt *pkt = target_sock->head;
+  target_sock->head = pkt->next;
+  if (target_sock->head == 0) {
+    target_sock->tail = 0;
+  }
+  target_sock->count--;
+
+  release(&target_sock->lock);
+
+  // 4. 将数据拷贝回用户空间
+  int copy_bytes = (pkt->len < maxlen) ? pkt->len : maxlen;
+  char *payload = pkt->buf + sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp);
+
+  uint32 src_ip = pkt->src_ip;
+  uint16 src_port = pkt->src_port;
+
+  if (copyout(p->pagetable, src_addr, (char *)&src_ip, sizeof(src_ip)) < 0 ||
+      copyout(p->pagetable, sport_addr, (char *)&src_port, sizeof(src_port)) < 0 ||
+      copyout(p->pagetable, buf_addr, payload, copy_bytes) < 0) {
+    kfree(pkt->buf);
+    kfree((char *)pkt);
+    return -1;
+  }
+
+  // 5. 释放内存
+  kfree(pkt->buf);
+  kfree((char *)pkt);
+
+  return copy_bytes;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -182,18 +334,95 @@ sys_send(void)
 void
 ip_rx(char *buf, int len)
 {
-  // don't delete this printf; make grade depends on it.
   static int seen_ip = 0;
   if(seen_ip == 0)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
-}
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
 
+  // 1. 基本安全与协议校验
+  if (len < sizeof(struct eth) + sizeof(struct ip)) {
+    kfree(buf);
+    return;
+  }
+
+  if (ip->ip_p != IPPROTO_UDP) {
+    kfree(buf);
+    return;
+  }
+
+  // 2. 解析 UDP 头部
+  struct udp *udp = (struct udp *)(ip + 1);
+  int eth_ip_udp_hdr_len = sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp);
+  if (len < eth_ip_udp_hdr_len) {
+    kfree(buf);
+    return;
+  }
+
+  uint16 dport = ntohs(udp->dport);
+  uint16 sport = ntohs(udp->sport);
+  uint32 src_ip = ntohl(ip->ip_src);
+  int payload_len = ntohs(udp->ulen) - sizeof(struct udp);
+
+  if (payload_len < 0 || eth_ip_udp_hdr_len + payload_len > len) {
+    kfree(buf);
+    return;
+  }
+
+  // 3. 查找监听 dport 的 socket
+  acquire(&sockets_lock);
+  struct sock *target_sock = 0;
+  for (int i = 0; i < MAX_SOCKETS; i++) {
+    if (sockets[i].used && sockets[i].port == dport) {
+      target_sock = &sockets[i];
+      break;
+    }
+  }
+
+  if (!target_sock) {
+    release(&sockets_lock);
+    kfree(buf); // 没有进程监听此端口，丢弃
+    return;
+  }
+
+  // 4. 入队并唤醒等待进程
+  acquire(&target_sock->lock);
+  release(&sockets_lock);
+
+  if (target_sock->count >= MAX_QUEUE) {
+    // 队列满了，溢出丢弃
+    release(&target_sock->lock);
+    kfree(buf);
+    return;
+  }
+
+  // 分配节点记录数据包元信息
+  struct rx_pkt *pkt = (struct rx_pkt *)kalloc();
+  if (!pkt) {
+    release(&target_sock->lock);
+    kfree(buf);
+    return;
+  }
+
+  pkt->src_ip = src_ip;
+  pkt->src_port = sport;
+  pkt->len = payload_len;
+  pkt->buf = buf; // 保持对底层 buf 的引用，在 recv 复制完后再 kfree
+  pkt->next = 0;
+
+  if (target_sock->tail == 0) {
+    target_sock->head = target_sock->tail = pkt;
+  } else {
+    target_sock->tail->next = pkt;
+    target_sock->tail = pkt;
+  }
+  target_sock->count++;
+
+  wakeup(target_sock); // 唤醒阻塞在 recv 上的进程
+  release(&target_sock->lock);
+}
 //
 // send an ARP reply packet to tell qemu to map
 // xv6's ip address to its ethernet address.
@@ -214,6 +443,10 @@ arp_rx(char *inbuf)
   seen_arp = 1;
 
   struct eth *ineth = (struct eth *) inbuf;
+
+  // 动态更新 host_mac 为正确的发送方 MAC
+  memmove(host_mac, ineth->shost, ETHADDR_LEN);
+
   struct arp *inarp = (struct arp *) (ineth + 1);
 
   char *buf = kalloc();

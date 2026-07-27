@@ -9,9 +9,11 @@
 
 #define TX_RING_SIZE 16
 static struct tx_desc tx_ring[TX_RING_SIZE] __attribute__((aligned(16)));
+static char *tx_bufs[TX_RING_SIZE];
 
 #define RX_RING_SIZE 16
 static struct rx_desc rx_ring[RX_RING_SIZE] __attribute__((aligned(16)));
+static char *rx_bufs[RX_RING_SIZE];
 
 // remember where the e1000's registers live.
 static volatile uint32 *regs;
@@ -43,6 +45,7 @@ e1000_init(uint32 *xregs)
   for (i = 0; i < TX_RING_SIZE; i++) {
     tx_ring[i].status = E1000_TXD_STAT_DD;
     tx_ring[i].addr = 0;
+    tx_bufs[i] = 0;
   }
   regs[E1000_TDBAL] = (uint64) tx_ring;
   if(sizeof(tx_ring) % 128 != 0)
@@ -53,9 +56,10 @@ e1000_init(uint32 *xregs)
   // [E1000 14.4] Receive initialization
   memset(rx_ring, 0, sizeof(rx_ring));
   for (i = 0; i < RX_RING_SIZE; i++) {
-    rx_ring[i].addr = (uint64) kalloc();
-    if (!rx_ring[i].addr)
+    rx_bufs[i] = kalloc();
+    if (!rx_bufs[i])
       panic("e1000");
+    rx_ring[i].addr = (uint64) rx_bufs[i];
   }
   regs[E1000_RDBAL] = (uint64) rx_ring;
   if(sizeof(rx_ring) % 128 != 0)
@@ -93,32 +97,78 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
-  // return 0 on success.
-  // return -1 on failure (e.g., there is no descriptor available)
-  // so that the caller knows to free buf.
-  //
+  acquire(&e1000_lock);
 
+  // 1. 获取硬件期待的下一个发送描述符索引 (TDT)
+  uint32 idx = regs[E1000_TDT];
+
+  // 2. 检查描述符是否仍处于发送中 (DD 标志位为 0 表示网卡还没发完)
+  if ((tx_ring[idx].status & E1000_TXD_STAT_DD) == 0) {
+    release(&e1000_lock);
+    return -1; // 缓冲区已满，放弃发送
+  }
+
+  // 3. 如果该描述符之前挂载过旧的 buffer，释放旧内存
+  if (tx_bufs[idx]) {
+    kfree(tx_bufs[idx]);
+    tx_bufs[idx] = 0;
+  }
+
+  // 4. 填充新的数据包描述符
+  tx_bufs[idx] = buf;
+  tx_ring[idx].addr = (uint64)buf;
+  tx_ring[idx].length = len;
   
+  // CMD 设置:
+  // E1000_TXD_CMD_EOP: End of Packet (包的结束)
+  // E1000_TXD_CMD_RS: Report Status (让硬件发完后把 status 的 DD 位置 1)
+  tx_ring[idx].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  tx_ring[idx].status = 0; // 清置状态位
+
+  // 5. 推进 TDT 指针通知硬件开始 DMA 发送
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
-static void
+void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  acquire(&e1000_lock);
 
+  // 1. RDT + 1 是下一个硬件可能写入数据的描述符
+  uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  // 2. 循环处理所有已经完成 DMA 写入的包 (DD 标志位置位)
+  while (rx_ring[idx].status & E1000_RXD_STAT_DD) {
+    char *buf = rx_bufs[idx];
+    int len = rx_ring[idx].length;
+
+    // 3. 为该描述符分配一块全新的内存页供网卡下次接收使用
+    char *new_buf = kalloc();
+    if (!new_buf) {
+      panic("e1000_recv: kalloc failed");
+    }
+
+    rx_bufs[idx] = new_buf;
+    rx_ring[idx].addr = (uint64)new_buf;
+    rx_ring[idx].status = 0; // 重置 DD 标志位
+
+    // 4. 更新 RDT 指针，告诉硬件这个槽位已被空出
+    regs[E1000_RDT] = idx;
+
+    // 5. 将接收到的数据包提交给协议栈 (注意：在释放锁前或解锁后递交)
+    // 递交后 net_rx 会接管 buf 的释放，或者交给 ip_rx
+    release(&e1000_lock);
+    net_rx(buf, len);
+    acquire(&e1000_lock);
+
+    // 移动到下一个 slot
+    idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+  }
+
+  release(&e1000_lock);
 }
 
 void
