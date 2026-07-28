@@ -121,67 +121,68 @@ release(struct spinlock *lk)
 }
 
 #ifdef LAB_LOCK
-static void
-read_acquire_inner(struct rwspinlock *rwlk)
-{
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
-}
 
-static void
-read_release_inner(struct rwspinlock *rwlk)
+void
+initrwlock(struct rwspinlock *rw)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
-}
-
-static void
-write_acquire_inner(struct rwspinlock *rwlk)
-{
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
-}
-
-static void
-write_release_inner(struct rwspinlock *rwlk)
-{
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  initlock(&rw->lk, "rwlk_internal");
+  rw->read_cnt = 0;
+  rw->writer = 0;
+  rw->waiting_writers = 0;
+  rw->name = "rwspinlock";
 }
 
 void
-read_acquire(struct rwspinlock *rwlk)
+read_acquire(struct rwspinlock *rw)
 {
-  push_off(); // disable interrupts to avoid deadlock.
-  read_acquire_inner(rwlk);
+  while (1) {
+    acquire(&rw->lk);
+    // 写者优先原则：
+    // 没有写者在写 (writer == 0)，且没有写者在排队 (waiting_writers == 0)
+    if (rw->writer == 0 && rw->waiting_writers == 0) {
+      rw->read_cnt++;
+      release(&rw->lk);
+      break;
+    }
+    release(&rw->lk);
+  }
 }
 
 void
-read_release(struct rwspinlock *rwlk)
+read_release(struct rwspinlock *rw)
 {
-  read_release_inner(rwlk);
-  pop_off();
+  acquire(&rw->lk);
+  rw->read_cnt--;
+  release(&rw->lk);
 }
 
 void
-write_acquire(struct rwspinlock *rwlk)
+write_acquire(struct rwspinlock *rw)
 {
-  push_off(); // disable interrupts to avoid deadlock.
-  write_acquire_inner(rwlk);
+  acquire(&rw->lk);
+  // 1. 进门立刻标记有写者在等待/处理
+  rw->waiting_writers++;
+
+  while (1) {
+    // 2. 只有当没有其他写者 (writer == 0) 且没有读者 (read_cnt == 0) 时才真正拿到锁
+    if (rw->writer == 0 && rw->read_cnt == 0) {
+      rw->writer = 1;
+      release(&rw->lk);
+      break;
+    }
+    release(&rw->lk);
+    acquire(&rw->lk);
+  }
 }
 
 void
-write_release(struct rwspinlock *rwlk)
+write_release(struct rwspinlock *rw)
 {
-  write_release_inner(rwlk);
-  pop_off();
-}
-
-void
-initrwlock(struct rwspinlock *rwlk)
-{
-  // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  acquire(&rw->lk);
+  rw->writer = 0;
+  // 3. 彻底释放锁时，才扣减 waiting_writers
+  rw->waiting_writers--;
+  release(&rw->lk);
 }
 
 // Test rwspinlock implementation.
