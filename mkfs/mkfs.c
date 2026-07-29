@@ -259,20 +259,23 @@ iappend(uint inum, void *xp, int n)
   struct dinode din;
   char buf[BSIZE];
   uint indirect[NINDIRECT];
+  uint indirect2[NINDIRECT];
   uint x;
 
   rinode(inum, &din);
   off = xint(din.size);
-  // printf("append inum %d at off %d sz %d\n", inum, off, n);
   while(n > 0){
     fbn = off / BSIZE;
     assert(fbn < MAXFILE);
+
     if(fbn < NDIRECT){
+      // 1. 直接块
       if(xint(din.addrs[fbn]) == 0){
         din.addrs[fbn] = xint(freeblock++);
       }
       x = xint(din.addrs[fbn]);
-    } else {
+    } else if(fbn < NDIRECT + NINDIRECT){
+      // 2. 单重间接块
       if(xint(din.addrs[NDIRECT]) == 0){
         din.addrs[NDIRECT] = xint(freeblock++);
       }
@@ -281,8 +284,34 @@ iappend(uint inum, void *xp, int n)
         indirect[fbn - NDIRECT] = xint(freeblock++);
         wsect(xint(din.addrs[NDIRECT]), (char*)indirect);
       }
-      x = xint(indirect[fbn-NDIRECT]);
+      x = xint(indirect[fbn - NDIRECT]);
+    } else {
+      // 3. 双重间接块 (⚠️ 之前缺失的就是这里！)
+      uint double_bn = fbn - NDIRECT - NINDIRECT;
+      uint idx1 = double_bn / NINDIRECT;
+      uint idx2 = double_bn % NINDIRECT;
+
+      // 一级索引表
+      if(xint(din.addrs[NDIRECT + 1]) == 0){
+        din.addrs[NDIRECT + 1] = xint(freeblock++);
+      }
+      rsect(xint(din.addrs[NDIRECT + 1]), (char*)indirect);
+
+      // 二级索引表
+      if(indirect[idx1] == 0){
+        indirect[idx1] = xint(freeblock++);
+        wsect(xint(din.addrs[NDIRECT + 1]), (char*)indirect);
+      }
+      rsect(xint(indirect[idx1]), (char*)indirect2);
+
+      // 数据块
+      if(indirect2[idx2] == 0){
+        indirect2[idx2] = xint(freeblock++);
+        wsect(xint(indirect[idx1]), (char*)indirect2);
+      }
+      x = xint(indirect2[idx2]);
     }
+
     n1 = min(n, (fbn + 1) * BSIZE - off);
     rsect(x, buf);
     bcopy(p, buf + off - (fbn * BSIZE), n1);

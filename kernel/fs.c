@@ -105,6 +105,87 @@ bfree(int dev, uint b)
   brelse(bp);
 }
 
+// Inode content
+//
+// The content (data) associated with each inode is stored
+// in blocks on the disk. The first NDIRECT block numbers
+// are listed in ip->addrs[].  The next NINDIRECT blocks are
+// listed in block ip->addrs[NDIRECT].
+
+
+static uint
+bmap(struct inode *ip, uint bn)
+{
+  uint addr, *a;
+  struct buf *bp;
+
+  if(bn < NDIRECT){
+    if((addr = ip->addrs[bn]) == 0)
+      ip->addrs[bn] = addr = balloc(ip->dev);
+    return addr;
+  }
+  bn -= NDIRECT;
+
+  if(bn < NINDIRECT){
+    // 单重间接块
+    if((addr = ip->addrs[NDIRECT]) == 0)
+      ip->addrs[NDIRECT] = addr = balloc(ip->dev);
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[bn]) == 0){
+      a[bn] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+    brelse(bp);
+    return addr;
+  }
+  bn -= NINDIRECT;
+
+  if(bn < NDINDIRECT){
+    // 双重间接块
+    // 1. 获取/分配双重间接块（一级索引表块）
+    if((addr = ip->addrs[NDIRECT + 1]) == 0) {
+      if((ip->addrs[NDIRECT + 1] = addr = balloc(ip->dev)) == 0)
+        return 0; // 如果磁盘空间满了，安全退出
+    }
+    
+    // 2. 读取一级索引表块，寻找二级索引表块
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    uint idx1 = bn / NINDIRECT;
+    uint idx2 = bn % NINDIRECT;
+
+    uint sub_addr = a[idx1];
+    if(sub_addr == 0){
+      sub_addr = a[idx1] = balloc(ip->dev);
+      if(sub_addr == 0){ // ⚠️ 修复：如果 balloc 失败，必须释放 bp 后才能退出！
+        brelse(bp);
+        return 0;
+      }
+      log_write(bp);
+    }
+    brelse(bp); // 正确释放一级索引表 buffer
+
+    // 3. 读取二级索引表块，寻找最终的数据块
+    bp = bread(ip->dev, sub_addr);
+    a = (uint*)bp->data;
+    if((addr = a[idx2]) == 0){
+      a[idx2] = addr = balloc(ip->dev);
+      if(addr == 0){ // ⚠️ 修复：如果 balloc 失败，释放二级索引表 buffer
+        brelse(bp);
+        return 0;
+      }
+      log_write(bp);
+    }
+    brelse(bp);
+
+    return addr;
+  }
+
+  panic("bmap: out of range");
+}
+
+
 // Inodes.
 //
 // An inode describes a single unnamed file.
@@ -374,74 +455,28 @@ void
 ireclaim(int dev)
 {
   for (int inum = 1; inum < sb.ninodes; inum++) {
-    struct inode *ip = 0;
     struct buf *bp = bread(dev, IBLOCK(inum, sb));
     struct dinode *dip = (struct dinode *)bp->data + inum % IPB;
-    if (dip->type != 0 && dip->nlink == 0) {  // is an orphaned inode
-      printf("ireclaim: orphaned inode %d\n", inum);
-      ip = iget(dev, inum);
-    }
+    int is_orphan = (dip->type != 0 && dip->nlink == 0);
     brelse(bp);
-    if (ip) {
-      begin_op();
-      ilock(ip);
-      iunlock(ip);
-      iput(ip);
-      end_op();
+
+    if (is_orphan) {
+      printf("ireclaim: orphaned inode %d\n", inum);
+      struct inode *ip = iget(dev, inum);
+      if (ip) {
+        // ⚠️ 正确做法：不需要外面手动加 begin_op() 和 ilock()
+        // 只需要拿到 ip，直接调用 iput(ip)！
+        // iput 内部会自动判断 nlink == 0，自动 begin_op()，自动 ilock(ip)，自动 itrunc(ip) 并释放磁盘块！
+        iput(ip); 
+      }
     }
   }
 }
-
-// Inode content
-//
-// The content (data) associated with each inode is stored
-// in blocks on the disk. The first NDIRECT block numbers
-// are listed in ip->addrs[].  The next NINDIRECT blocks are
-// listed in block ip->addrs[NDIRECT].
 
 // Return the disk block address of the nth block in inode ip.
 // If there is no such block, bmap allocates one.
 // returns 0 if out of disk space.
-static uint
-bmap(struct inode *ip, uint bn)
-{
-  uint addr, *a;
-  struct buf *bp;
 
-  if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[bn] = addr;
-    }
-    return addr;
-  }
-  bn -= NDIRECT;
-
-  if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
-    if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[NDIRECT] = addr;
-    }
-    bp = bread(ip->dev, addr);
-    a = (uint*)bp->data;
-    if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr){
-        a[bn] = addr;
-        log_write(bp);
-      }
-    }
-    brelse(bp);
-    return addr;
-  }
-
-  panic("bmap: out of range");
-}
 
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
@@ -450,8 +485,11 @@ itrunc(struct inode *ip)
 {
   int i, j;
   struct buf *bp;
+  struct buf *bp2;
   uint *a;
+  uint *a2;
 
+  // 1. 释放直接块
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -459,6 +497,7 @@ itrunc(struct inode *ip)
     }
   }
 
+  // 2. 释放单重间接块
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
@@ -469,6 +508,27 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 3. 释放双重间接块
+  if(ip->addrs[NDIRECT + 1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint*)bp->data;
+    for(i = 0; i < NINDIRECT; i++){
+      if(a[i]){
+        bp2 = bread(ip->dev, a[i]);
+        a2 = (uint*)bp2->data;
+        for(j = 0; j < NINDIRECT; j++){
+          if(a2[j])
+            bfree(ip->dev, a2[j]);
+        }
+        brelse(bp2);
+        bfree(ip->dev, a[i]);
+      }
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
