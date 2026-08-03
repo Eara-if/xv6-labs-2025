@@ -42,35 +42,58 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
-  // since we're now in the kernel.
-  w_stvec((uint64)kernelvec);  //DOC: kernelvec
+  w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
   
-  // save user program counter.
   p->trapframe->epc = r_sepc();
+  uint64 scause = r_scause(); // 注意：此处变量名为 scause
   
-  if(r_scause() == 8){
+  if(scause == 8){
     // system call
-
     if(killed(p))
       kexit(-1);
 
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
     p->trapframe->epc += 4;
-
-    // an interrupt will change sepc, scause, and sstatus,
-    // so enable only now that we're done with those registers.
     intr_on();
-
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if(scause == 13 || scause == 15) { 
+    // 【13: 读缺页 / 15: 写缺页】
+    uint64 va = r_stval();
+    
+    // 1. 优先尝试让 mmap 处理缺页
+    if(handle_mmap_fault(p, va) == 0){
+      // 成功处理 mmap 缺页
+    } 
+    // 2. 如果不是 mmap，再检查是否属于 sbrk 的 Lazy Allocation 范围
+    else if(va < p->sz && va < MAXVA) {
+      uint64 va_page = PGROUNDDOWN(va);
+      pte_t *pte = walk(p->pagetable, va_page, 0);
+
+      if (pte == 0 || (*pte & PTE_V) == 0) {
+        char *mem = kalloc();
+        if (mem == 0) {
+          setkilled(p);
+        } else {
+          memset(mem, 0, PGSIZE);
+          if (mappages(p->pagetable, va_page, PGSIZE, (uint64)mem, PTE_W | PTE_R | PTE_U) != 0) {
+            kfree(mem);
+            setkilled(p);
+          }
+        }
+      } else {
+        // 页表已有效但依然触发缺页，属于非法权限访问（如写只读页）
+        setkilled(p);
+      }
+    } 
+    // 3. 既非 mmap 也非合法 sbrk 堆地址 -> 判定非法越界访问，杀死进程
+    else {
+      setkilled(p);
+    }
+  } else if(scause == 12) {
+    setkilled(p);
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
@@ -80,16 +103,12 @@ usertrap(void)
   if(killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
     yield();
 
   prepare_return();
 
-  // the user page table to switch to, for trampoline.S
   uint64 satp = MAKE_SATP(p->pagetable);
-
-  // return to trampoline.S; satp value in a0.
   return satp;
 }
 

@@ -35,6 +35,13 @@ int unbind(uint16);
 int send(uint16, uint32, uint16, char *, uint32);
 int recv(uint16, uint32*, uint16*, char *, uint32);
 #endif
+
+// ⚠️ 注意：这里应该用 LAB_MMAP！且参数类型用 int 或 size_t/off_t
+#ifdef LAB_MMAP
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
+int munmap(void *addr, size_t length);
+#endif
+
 #ifdef LAB_PGTBL
 int ugetpid(void);
 uint64 pgpte(void*);

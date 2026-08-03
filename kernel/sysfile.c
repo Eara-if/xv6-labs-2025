@@ -503,3 +503,209 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd, offset;
+  struct file *f;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr); 
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if(argfd(4, &fd, &f) < 0)
+    return -1;
+  argint(5, &offset);
+
+  if(!f->readable && (prot & PROT_READ))
+    return -1;
+  if(!f->writable && (MAP_SHARED & flags) && (prot & PROT_WRITE))
+    return -1;
+
+  // 寻找一个空闲的 VMA 槽位
+  struct vma *v = 0;
+  for(int i = 0; i < 16; i++){
+    if(!p->vmas[i].used){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(!v) return -1; 
+
+  // 选定一个固定的 mmap 寻找起始地址（例如 0x60000000，避开堆区 p->sz）
+  // 查找一个不重叠的虚拟地址区间
+  uint64 vma_addr = 0x60000000;
+  for(int i = 0; i < 16; i++){
+    if(p->vmas[i].used){
+      if(vma_addr < p->vmas[i].addr + p->vmas[i].len){
+        vma_addr = PGROUNDUP(p->vmas[i].addr + p->vmas[i].len);
+      }
+    }
+  }
+
+  /* 绝对不要修改 p->sz ！ */
+
+  v->used = 1;
+  v->addr = vma_addr;
+  v->len = len;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = filedup(f); 
+  v->offset = offset;
+
+  return vma_addr;
+}
+
+int
+handle_mmap_fault(struct proc *p, uint64 va)
+{
+  uint64 scause = r_scause();
+
+  // 1. 查找 va 落在哪个 VMA 范围内
+  struct vma *v = 0;
+  for(int i = 0; i < 16; i++){
+    if(p->vmas[i].used && va >= p->vmas[i].addr && va < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(!v) return -1; // 不属于任何 VMA，返回 -1 交给外层 kill
+
+  // 2. 权限校验（修复卡死在 read-only memory 测试的关键逻辑）
+  // 如果是写缺页 (scause == 15)，但该 VMA 并没有 PROT_WRITE 权限，直接拒绝
+  if(scause == 15 && !(v->prot & PROT_WRITE)){
+    return -1;
+  }
+
+  uint64 va_page = PGROUNDDOWN(va);
+
+  // 3. 检查该页是否已经映射过
+  pte_t *pte = walk(p->pagetable, va_page, 0);
+  if(pte && (*pte & PTE_V)){
+    // 如果已经存在 Valid 映射却依然触发了缺页（如只读页面尝试写入），判定非法，返回 -1 杀死进程
+    return -1;
+  }
+
+  // 4. 分配物理内存
+  char *mem = kalloc();
+  if(!mem) return -1;
+  memset(mem, 0, PGSIZE);
+
+  // 5. 从文件中读取对应页的数据
+  uint64 off = v->offset + (va_page - v->addr);
+  int read_bytes = 0;
+  if(off < v->f->ip->size){
+    if(off + PGSIZE > v->f->ip->size)
+      read_bytes = v->f->ip->size - off;
+    else
+      read_bytes = PGSIZE;
+  }
+
+  if(read_bytes > 0){
+    ilock(v->f->ip);
+    readi(v->f->ip, 0, (uint64)mem, off, read_bytes); // src_is_user = 0
+    iunlock(v->f->ip);
+  }
+
+  // 6. 设置 PTE 标志位
+  int perm = PTE_U;
+  if(v->prot & PROT_READ)  perm |= PTE_R;
+  if(v->prot & PROT_WRITE) perm |= (PTE_W | PTE_D); // 标记可写 & 脏页
+
+  // 7. 映射到进程页表
+  if(mappages(p->pagetable, va_page, PGSIZE, (uint64)mem, perm) != 0){
+    kfree(mem);
+    return -1;
+  }
+
+  return 0;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  argaddr(0, &addr);
+  argint(1, &len);
+
+  struct proc *p = myproc();
+  struct vma *v = 0;
+
+  for(int i = 0; i < 16; i++){
+    if(p->vmas[i].used && addr >= p->vmas[i].addr && addr < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(!v) return -1;
+
+  uint64 unmap_start = addr;
+  uint64 unmap_len = len;
+
+  for(uint64 va = unmap_start; va < unmap_start + unmap_len; va += PGSIZE){
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if(pte && (*pte & PTE_V)){
+      // 如果是 MAP_SHARED，将修改写回文件
+      if(v->flags & MAP_SHARED){
+        uint64 off = v->offset + (va - v->addr); // 修正：必须计算相对于文件起始的准确 offset
+        uint read_bytes = PGSIZE;
+        if(off + PGSIZE > v->f->ip->size){
+          if(v->f->ip->size > off)
+            read_bytes = v->f->ip->size - off;
+          else
+            read_bytes = 0;
+        }
+
+
+        if(read_bytes > 0){
+          uint64 pa = PTE2PA(*pte);
+          begin_op();
+          ilock(v->f->ip);
+          writei(v->f->ip, 0, pa, off, read_bytes); // 修正：传入准确的 offset 刷盘
+          iunlock(v->f->ip);
+          end_op();
+        }
+      }
+      // 解除映射并释放物理页
+      uvmunmap(p->pagetable, va, 1, 1);
+    }
+  }
+
+  // 更新 VMA 范围
+// 正确更新 VMA 边界
+  if (addr == v->addr) {
+    v->addr += len;
+    v->offset += len;
+    v->len -= len;
+  } else if (addr + len == v->addr + v->len) {
+    v->len -= len;
+  } else if (addr > v->addr && addr + len < v->addr + v->len) {
+    // 中间裁剪：需要分裂出一个新的 VMA
+    // 寻找空闲 VMA 槽位给后半段
+    struct vma *new_v = 0;
+    for(int i = 0; i < 16; i++){
+      if(!p->vmas[i].used){ new_v = &p->vmas[i]; break; }
+    }
+    if(new_v){
+      *new_v = *v;
+      new_v->addr = addr + len;
+      new_v->offset = v->offset + (addr + len - v->addr);
+      new_v->len = (v->addr + v->len) - (addr + len);
+      new_v->f = filedup(v->f); // 别忘了给新 VMA 增加文件引用计数
+    }
+    v->len = addr - v->addr;
+  }
+
+  // 整个 VMA 清理干净后释放结构
+  if(v->len == 0){
+    fileclose(v->f);
+    v->f = 0;
+    v->used = 0;
+  }
+
+  return 0;
+}

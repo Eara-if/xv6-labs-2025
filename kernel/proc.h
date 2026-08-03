@@ -81,6 +81,19 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// 标识 VMA 是否被占用
+#define VMA_USED 1
+
+struct vma {
+  int used;           // 是否被使用
+  uint64 addr;        // VMA 映射的起始虚拟地址
+  uint64 len;         // 映射区域的长度（字节）
+  int prot;           // 权限：PROT_READ, PROT_WRITE
+  int flags;          // 标志：MAP_SHARED, MAP_PRIVATE
+  struct file *f;     // 关联的 xv6 文件指针
+  uint64 offset;      // 文件偏移（实验中固定为 0）
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -104,4 +117,8 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vma vmas[16]; // 16 个 VMA 槽位，足够 mmaptest 使用  
 };
+
+// kernel/proc.h
+

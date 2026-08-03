@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "sleeplock.h" // 👈 【新增】提供 struct sleeplock 的完整定义
+#include "fs.h"        // 2. 再包含 fs.h（定义了 NDIRECT）
+#include "fcntl.h"    // 👈 【新增】解决 MAP_SHARED / MAP_PRIVATE 宏定义
+#include "file.h"     // 👈 【新增】解决 struct file 结构体解引用问题
 
 struct cpu cpus[NCPU];
 
@@ -149,6 +153,43 @@ found:
   return p;
 }
 
+// 辅助函数：释放并清理指定 VMA 的所有映射（用于 exit 和 freeproc）
+void
+vma_unmap(struct proc *p, struct vma *v)
+{
+  if(!v->used) return;
+
+  for(uint64 va = v->addr; va < v->addr + v->len; va += PGSIZE){
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if(pte && (*pte & PTE_V)){
+      if(v->flags & MAP_SHARED){
+        uint64 off = v->offset + (va - v->addr); // 修正：计算文件偏移量
+        uint read_bytes = PGSIZE;
+        if(off + PGSIZE > v->f->ip->size){
+          if(v->f->ip->size > off)
+            read_bytes = v->f->ip->size - off;
+          else
+            read_bytes = 0;
+        }
+
+        if(read_bytes > 0){
+          uint64 pa = PTE2PA(*pte);
+          begin_op();
+          ilock(v->f->ip);
+          writei(v->f->ip, 0, pa, off, read_bytes);
+          iunlock(v->f->ip);
+          end_op();
+        }
+      }
+      uvmunmap(p->pagetable, va, 1, 1);
+    }
+  }
+
+  fileclose(v->f);
+  v->f = 0;
+  v->used = 0;
+}
+
 // free a proc structure and the data hanging from it,
 // including user pages.
 // p->lock must be held.
@@ -158,6 +199,15 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
+
+  // ------------ 【新增：清理 VMA 数组】 ------------
+  for(int i = 0; i < 16; i++){
+    if(p->vmas[i].used){
+      vma_unmap(p, &p->vmas[i]);
+    }
+  }
+  // ------------------------------------------------
+
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
@@ -170,7 +220,6 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->state = UNUSED;
 }
-
 // Create a user page table for a given process, with no user memory,
 // but with trampoline and trapframe pages.
 pagetable_t
@@ -285,6 +334,27 @@ kfork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  // 复制父进程已建立映射的 mmap 物理页到子进程
+  for(i = 0; i < 16; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      if(np->vmas[i].f)
+        filedup(np->vmas[i].f);
+
+      // 检查父进程该 VMA 内哪些页已经建立过映射，同步分配并复制给子进程
+      for(uint64 va = p->vmas[i].addr; va < p->vmas[i].addr + p->vmas[i].len; va += PGSIZE){
+        pte_t *pte = walk(p->pagetable, va, 0);
+        if(pte && (*pte & PTE_V)){
+          char *mem = kalloc();
+          if(mem){
+            memmove(mem, (char*)PTE2PA(*pte), PGSIZE);
+            mappages(np->pagetable, va, PGSIZE, (uint64)mem, PTE_FLAGS(*pte));
+          }
+        }
+      }
+    }
+  }
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -336,6 +406,14 @@ kexit(int status)
       p->ofile[fd] = 0;
     }
   }
+
+  // ------------ 【新增：退出时写回并释放所有 VMA】 ------------
+  for(int i = 0; i < 16; i++){
+    if(p->vmas[i].used){
+      vma_unmap(p, &p->vmas[i]);
+    }
+  }
+  // -----------------------------------------------------------
 
   begin_op();
   iput(p->cwd);
