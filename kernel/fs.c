@@ -63,14 +63,20 @@ bzero(int dev, int bno)
 
 // Allocate a zeroed disk block.
 // returns 0 if out of disk space.
+static uint last_alloc = 0;
+
+// Allocate a zeroed disk block.
+// returns 0 if out of disk space.
 static uint
 balloc(uint dev)
 {
-  int b, bi, m;
+  int bi, m;
   struct buf *bp;
 
-  bp = 0;
-  for(b = 0; b < sb.size; b += BPB){
+  // 从上次分配的位置所在 bitmap 块开始查找，避免 O(N^2) 重复扫描前段已满的 bitmap
+  uint start_b = (last_alloc / BPB) * BPB;
+  for(uint pass = 0; pass < sb.size; pass += BPB){
+    uint b = (start_b + pass) % sb.size;
     bp = bread(dev, BBLOCK(b, sb));
     for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
       m = 1 << (bi % 8);
@@ -79,6 +85,7 @@ balloc(uint dev)
         log_write(bp);
         brelse(bp);
         bzero(dev, b + bi);
+        last_alloc = b + bi;
         return b + bi;
       }
     }
@@ -103,7 +110,12 @@ bfree(int dev, uint b)
   bp->data[bi/8] &= ~m;
   log_write(bp);
   brelse(bp);
+
+  // 释放了更早的块时，重置 search pointer 以便优先重用
+  if(b < last_alloc)
+    last_alloc = b;
 }
+
 
 // Inode content
 //
@@ -120,20 +132,28 @@ bmap(struct inode *ip, uint bn)
   struct buf *bp;
 
   if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0)
-      ip->addrs[bn] = addr = balloc(ip->dev);
+    if((addr = ip->addrs[bn]) == 0){
+      if((ip->addrs[bn] = addr = balloc(ip->dev)) == 0)
+        return 0;
+    }
     return addr;
   }
   bn -= NDIRECT;
 
   if(bn < NINDIRECT){
     // 单重间接块
-    if((addr = ip->addrs[NDIRECT]) == 0)
-      ip->addrs[NDIRECT] = addr = balloc(ip->dev);
+    if((addr = ip->addrs[NDIRECT]) == 0){
+      if((ip->addrs[NDIRECT] = addr = balloc(ip->dev)) == 0)
+        return 0;
+    }
     bp = bread(ip->dev, addr);
     a = (uint*)bp->data;
     if((addr = a[bn]) == 0){
       a[bn] = addr = balloc(ip->dev);
+      if(addr == 0){
+        brelse(bp);
+        return 0;
+      }
       log_write(bp);
     }
     brelse(bp);
@@ -146,7 +166,7 @@ bmap(struct inode *ip, uint bn)
     // 1. 获取/分配双重间接块（一级索引表块）
     if((addr = ip->addrs[NDIRECT + 1]) == 0) {
       if((ip->addrs[NDIRECT + 1] = addr = balloc(ip->dev)) == 0)
-        return 0; // 如果磁盘空间满了，安全退出
+        return 0;
     }
     
     // 2. 读取一级索引表块，寻找二级索引表块
@@ -158,20 +178,20 @@ bmap(struct inode *ip, uint bn)
     uint sub_addr = a[idx1];
     if(sub_addr == 0){
       sub_addr = a[idx1] = balloc(ip->dev);
-      if(sub_addr == 0){ // ⚠️ 修复：如果 balloc 失败，必须释放 bp 后才能退出！
+      if(sub_addr == 0){
         brelse(bp);
         return 0;
       }
       log_write(bp);
     }
-    brelse(bp); // 正确释放一级索引表 buffer
+    brelse(bp);
 
     // 3. 读取二级索引表块，寻找最终的数据块
     bp = bread(ip->dev, sub_addr);
     a = (uint*)bp->data;
     if((addr = a[idx2]) == 0){
       a[idx2] = addr = balloc(ip->dev);
-      if(addr == 0){ // ⚠️ 修复：如果 balloc 失败，释放二级索引表 buffer
+      if(addr == 0){
         brelse(bp);
         return 0;
       }
