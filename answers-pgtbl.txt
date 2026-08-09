@@ -1,0 +1,227 @@
+===================================================================
+Lab 3: Page Tables - Answers
+===================================================================
+
+-------------------------------------------------------------------
+Task 1: Inspect a user-process page table
+-------------------------------------------------------------------
+Question: For every page table entry in the print_pgtbl output, 
+explain what it logically contains and what its permission bits are.
+
+Answers:
+
+1. va 0x0 (pte 0x21FCF45B, perm 0x5B):
+   - Logical content: The first page of the process text (code) segment.
+   - Permission bits (0x5B = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A):
+     Valid (V), Read (R), Execute (X), User-accessible (U), and Accessed (A).
+     Allows user mode to read and execute instructions from page 0.
+
+2. va 0x1000 (pte 0x21FCE85B, perm 0x5B):
+   - Logical content: The second page of the process text (code) segment.
+   - Permission bits (0x5B = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A):
+     Valid, Read, Execute, User-accessible, and Accessed.
+
+3. va 0xFFFFD000 / 0x3FFFFFD000 (USYSCALL page, if unmapped perm is 0x0):
+   - Logical content: Shared read-only page storing struct usyscall (e.g., PID).
+   - Permission bits (0x13 = PTE_V | PTE_R | PTE_U | PTE_A):
+     Valid, Read, User-accessible, Accessed. Read-only from user space.
+
+4. va 0xFFFFE000 / 0x3FFFFFFE000 (pte 0x21FD80C7, perm 0xC7):
+   - Logical content: TRAPFRAME page. Stores saved registers and trap context 
+     when transitioning between user mode and kernel mode.
+   - Permission bits (0xC7 = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D):
+     Valid, Read, Write, Accessed, Dirty. Notice PTE_U is NOT set, so it is 
+     only accessible in kernel mode to protect saved context from user tampering.
+
+5. va 0xFFFFF000 / 0x3FFFFFFF000 (pte 0x20001C4B, perm 0x4B):
+   - Logical content: TRAMPOLINE page. Contains assembly code for user/kernel 
+     trap entry and exit transitions.
+   - Permission bits (0x4B = PTE_V | PTE_R | PTE_X | PTE_A):
+     Valid, Read, Execute, Accessed. PTE_U is NOT set, making it only executable 
+     and readable in kernel mode.
+
+
+-------------------------------------------------------------------
+Task 2: Speed up system calls
+-------------------------------------------------------------------
+Question: Which other xv6 system call(s) could be made faster using 
+this shared page? Explain how.
+
+Answers:
+
+1. uptime():
+   - How: The kernel updates a tick counter in the shared read-only page 
+     during timer interrupts. The user-space library can read ticks directly 
+     from this shared page without making a system call (ecall) or crossing 
+     into kernel mode.
+
+2. gettimeofday() / time():
+   - How: The kernel maintains time structures in the shared page. User programs 
+     can read timestamps directly without context switching overhead (similar to 
+     Linux vDSO/vsyscall mechanisms).
+
+3. fstat() / uname():
+   - How: Read-only system metadata (such as system architecture or static process 
+     attributes) can be stored in the shared page and retrieved instantly in user space.
+
+
+-------------------------------------------------------------------
+Task 3: Print a page table
+-------------------------------------------------------------------
+Question: For every leaf page in the vmprint output, explain what it 
+logically contains and what its permission bits are, and how it relates 
+to the output of the earlier print_pgtbl() exercise above.
+
+Answers:
+
+Leaf pages in vmprint output (marked at level 2 depth ".. .. .."):
+
+1. va 0x0000000000000000 (perm 0x5B):
+   - Content: Text segment page 0 (User code).
+   - Perm: 0x5B (V, R, X, U, A). User read/execute.
+
+2. va 0x0000000000001000 (perm 0x5B):
+   - Content: Text segment page 1 (User code).
+   - Perm: 0x5B (V, R, X, U, A). User read/execute.
+
+3. va 0x0000000000002000 (perm 0xD7 / 0x17):
+   - Content: Data / BSS segment or user stack/heap page.
+   - Perm: Read/Write/User (V, R, W, U, A, D). User data page.
+
+4. va 0x0000000000003000 (perm 0x07):
+   - Content: Guard page beneath user stack.
+   - Perm: 0x07 (V, R, W) without PTE_U bit set, so any user access triggers 
+     a page fault (stack overflow guard).
+
+5. va 0x0000000000004000 (perm 0xD7 / 0x17):
+   - Content: User stack page.
+   - Perm: Read/Write/User (V, R, W, U, A, D).
+
+6. va 0x00000003fffffd000 (perm 0x13):
+   - Content: USYSCALL page (USYSCALL virtual address).
+   - Perm: 0x13 (V, R, U, A). User read-only.
+
+7. va 0x00000003fffffe000 (perm 0xC7):
+   - Content: TRAPFRAME page.
+   - Perm: 0xC7 (V, R, W, A, D). Kernel-only read/write.
+
+8. va 0x00000003ffffff000 (perm 0x4B):
+   - Content: TRAMPOLINE page.
+   - Perm: 0x4B (V, R, X, A). Kernel-only read/execute.
+
+Relationship to print_pgtbl():
+- vmprint displays the entire hierarchical 3-level page table tree 
+  (L2 -> L1 -> L0) starting from the root pagetable pointer.
+- print_pgtbl() directly queries the leaf PTEs for specific user virtual 
+  addresses.
+- Both refer to the exact same physical pages and permission bits for identical 
+  virtual addresses (Code, Data, Stack, USYSCALL, TRAPFRAME, TRAMPOLINE).
+
+  
+中文版：
+===================================================================
+Lab 3: 页表（Page Tables）- 思考题解答
+===================================================================
+
+-------------------------------------------------------------------
+任务 1: 查看用户进程页表（Inspect a user-process page table）
+-------------------------------------------------------------------
+问题: 请对 print_pgtbl 输出中的每个页表项，解释其逻辑上包含什么内容，
+以及它的权限位（permission bits）是什么含义。
+
+解答:
+
+1. va 0x0 (pte 0x21FCF45B, perm 0x5B):
+   - 逻辑内容: 进程代码段（Text Segment）的第 0 页。
+   - 权限位 (0x5B = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A):
+     有效位 (V)、可读 (R)、可执行 (X)、用户态可访问 (U)、已访问 (A)。
+     允许用户态程序读取并执行 0x0 虚拟地址处的指令。
+
+2. va 0x1000 (pte 0x21FCE85B, perm 0x5B):
+   - 逻辑内容: 进程代码段（Text Segment）的第 1 页。
+   - 权限位 (0x5B = PTE_V | PTE_R | PTE_X | PTE_U | PTE_A):
+     有效位、可读、可执行、用户态可访问、已访问。
+
+3. va 0xFFFFD000 / 0x3FFFFFD000 (USYSCALL 共享页):
+   - 逻辑内容: 内核与用户态共享的只读页面，存有 struct usyscall（如当前进程 PID）。
+   - 权限位 (0x13 = PTE_V | PTE_R | PTE_U | PTE_A):
+     有效位、可读、用户态可访问、已访问。用户态仅有读取权限，无法写入。
+
+4. va 0xFFFFE000 / 0x3FFFFFFE000 (pte 0x21FD80C7, perm 0xC7):
+   - 逻辑内容: TRAPFRAME（中断帧页面）。用于在用户态与内核态切换时保存/恢复寄存器上下文。
+   - 权限位 (0xC7 = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D):
+     有效位、可读、可写、已访问、已修改（Dirty）。
+     注意：没有设置 PTE_U（用户态不可访问），仅内核态可操作，防止用户恶意篡改寄存器上下文。
+
+5. va 0xFFFFF000 / 0x3FFFFFFF000 (pte 0x20001C4B, perm 0x4B):
+   - 逻辑内容: TRAMPOLINE（跳板页面）。包含陷入内核以及从内核返回用户态的汇编代码。
+   - 权限位 (0x4B = PTE_V | PTE_R | PTE_X | PTE_A):
+     有效位、可读、可执行、已访问。没有设置 PTE_U，仅在内核模式下可读取和执行。
+
+
+-------------------------------------------------------------------
+任务 2: 加速系统调用（Speed up system calls）
+-------------------------------------------------------------------
+问题: 还有哪些 xv6 系统调用可以通过这种共享只读页的方式实现加速？请解释如何实现。
+
+解答:
+
+1. uptime():
+   - 实现方式: 内核每次发生时钟中断时，在共享只读页中更新系统运行总 ticks 计数。
+     用户态库函数直接读取该共享页中的 ticks 变量，无需发起 ecall 陷入内核。
+
+2. gettimeofday() / time():
+   - 实现方式: 内核在共享页中维护高精度时间结构体。用户程序无需通过上下文切换
+     即可直接获取当前系统时间（类似于 Linux 的 vDSO 机制）。
+
+3. fstat() / uname():
+   - 实现方式: 将静态或极少变动的系统元数据（如系统版本、架构信息等）保存在共享页中，
+     用户态可以直接读取，避免系统调用开销。
+
+
+-------------------------------------------------------------------
+任务 3: 打印页表（Print a page table）
+-------------------------------------------------------------------
+问题: 对于 vmprint 输出中的每个叶子节点（Leaf Page），解释其逻辑上包含什么内容、
+权限位是什么，以及它们与前面 print_pgtbl() 的输出有何关联。
+
+解答:
+
+vmprint 输出中的叶子页面（在第 3 级页表底层，即标记为 ".. .. .." 的行）:
+
+1. va 0x0000000000000000 (perm 0x5B):
+   - 逻辑内容: 用户代码段（Text Segment）第 0 页。
+   - 权限: 0x5B (V, R, X, U, A)，用户态可读可执行。
+
+2. va 0x0000000000001000 (perm 0x5B):
+   - 逻辑内容: 用户代码段（Text Segment）第 1 页。
+   - 权限: 0x5B (V, R, X, U, A)，用户态可读可执行。
+
+3. va 0x0000000000002000 (perm 0xD7 / 0x17):
+   - 逻辑内容: 数据段（Data）/ BSS 段 / 用户堆（Heap）页面。
+   - 权限: 可读可写用户页 (V, R, W, U, A, D)。
+
+4. va 0x0000000000003000 (perm 0x07):
+   - 逻辑内容: 用户栈下方的保护页（Guard Page）。
+   - 权限: 0x07 (V, R, W) 未设置 PTE_U 位，用户态任何访问都会触发缺页异常（用来防止栈溢出）。
+
+5. va 0x0000000000004000 (perm 0xD7 / 0x17):
+   - 逻辑内容: 用户栈页（User Stack）。
+   - 权限: 可读可写用户页 (V, R, W, U, A, D)。
+
+6. va 0x00000003fffffd000 (perm 0x13):
+   - 逻辑内容: USYSCALL 共享页虚拟地址。
+   - 权限: 0x13 (V, R, U, A)，用户态只读。
+
+7. va 0x00000003fffffe000 (perm 0xC7):
+   - 逻辑内容: TRAPFRAME 中断帧页。
+   - 权限: 0xC7 (V, R, W, A, D)，内核态专属读写。
+
+8. va 0x00000003ffffff000 (perm 0x4B):
+   - 逻辑内容: TRAMPOLINE 跳板页。
+   - 权限: 0x4B (V, R, X, A)，内核态专属执行。
+
+与 print_pgtbl() 的关系:
+- vmprint() 打印的是从根页表开始的整个 3 级多级页表树（L2 -> L1 -> L0）。
+- print_pgtbl() 则是直接查询指定用户虚拟地址对应的叶子页表项（PTE）。
+- 两者在相同虚拟地址下指向完全相同的物理物理页（PA）和权限位（Perm）。

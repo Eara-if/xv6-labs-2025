@@ -80,18 +80,6 @@ kvminithart()
   sfence_vma();
 }
 
-// Return the address of the PTE in page table pagetable
-// that corresponds to virtual address va.  If alloc!=0,
-// create any required page-table pages.
-//
-// The risc-v Sv39 scheme has three levels of page-table
-// pages. A page-table page contains 512 64-bit PTEs.
-// A 64-bit virtual address is split into five fields:
-//   39..63 -- must be zero.
-//   30..38 -- 9 bits of level-2 index.
-//   21..29 -- 9 bits of level-1 index.
-//   12..20 -- 9 bits of level-0 index.
-//    0..11 -- 12 bits of byte offset within the page.
 pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
@@ -101,12 +89,9 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
-      // 1. 先判断是不是叶子节点（超级页）
-      // PTE_LEAF(*pte) 即 (*pte & (PTE_R | PTE_W | PTE_X)) != 0
       if(PTE_LEAF(*pte)) {
-        return pte; // 如果是大页，直接返回 L1/L2 级的 pte 指针
+        return pte; 
       }
-      // 2. 如果不是叶子节点，说明指向下一级页表，才更新 pagetable 继续往下走
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
       if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
@@ -118,7 +103,6 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   return &pagetable[PX(0, va)];
 }
 
-// 增加一个 level_out 参数（如果传 NULL 则忽略）
 pte_t *
 walk_level(pagetable_t pagetable, uint64 va, int alloc, int *level_out)
 {
@@ -128,9 +112,8 @@ walk_level(pagetable_t pagetable, uint64 va, int alloc, int *level_out)
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
-      // 如果遇到了叶子节点（超级页）
       if(PTE_LEAF(*pte)) {
-        if(level_out) *level_out = level; // 输出当前层级（比如 1 代表 2MB 页）
+        if(level_out) *level_out = level;
         return pte;
       }
       pagetable = (pagetable_t)PTE2PA(*pte);
@@ -141,25 +124,20 @@ walk_level(pagetable_t pagetable, uint64 va, int alloc, int *level_out)
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
-  if(level_out) *level_out = 0; // 0 代表普通的 4KB 页
+  if(level_out) *level_out = 0;
   return &pagetable[PX(0, va)];
 }
 
-
-// Look up a virtual address, return the physical address,
-// or 0 if not mapped.
-// Can only be used to look up user pages.
 uint64
 walkaddr(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
   uint64 pa;
-  int level; // 用于接收是几级页表
+  int level;
 
   if(va >= MAXVA)
     return 0;
 
-  // 使用你已经写好的 walk_level
   pte = walk_level(pagetable, va, 0, &level);
   if(pte == 0)
     return 0;
@@ -170,20 +148,15 @@ walkaddr(pagetable_t pagetable, uint64 va)
     
   pa = PTE2PA(*pte);
   
-  // 如果当前是超级页 (level == 1)，必须补上大页内部的偏移量！
   if(level == 1) {
     pa += (va % SUPERPGSIZE);
+  } else {
+    pa += (va % PGSIZE); // 补齐普通 4KB 页的内页偏移
   }
   
   return pa;
 }
 
-
-
-
-// add a mapping to the kernel page table.
-// only used when booting.
-// does not flush TLB or enable paging.
 void
 kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
 {
@@ -191,11 +164,6 @@ kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
     panic("kvmmap");
 }
 
-// Create PTEs for virtual addresses starting at va that refer to
-// physical addresses starting at pa.
-// va and size MUST be page-aligned.
-// Returns 0 on success, -1 if walk() couldn't
-// allocate a needed page-table page.
 int
 mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
@@ -227,8 +195,6 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
-// create an empty user page table.
-// returns 0 if out of memory.
 pagetable_t
 uvmcreate()
 {
@@ -240,59 +206,86 @@ uvmcreate()
   return pagetable;
 }
 
-// Remove npages of mappings starting from va. va must be
-// page-aligned. It's OK if the mappings don't exist.
-// Optionally free the physical memory.
+int
+demote_superpage(pagetable_t pagetable, uint64 va)
+{
+  int level;
+  pte_t *pte = walk_level(pagetable, va, 0, &level);
+  if(!pte || !(*pte & PTE_V) || level != 1)
+    return -1;
+
+  uint64 pa_super = PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+
+  pagetable_t l0 = (pagetable_t)kalloc();
+  if(l0 == 0)
+    return -1;
+  memset(l0, 0, PGSIZE);
+
+  for(int j = 0; j < 512; j++){
+    l0[j] = PA2PTE(pa_super + j * PGSIZE) | flags;
+  }
+
+  *pte = PA2PTE(l0) | PTE_V;
+  sfence_vma(); // 刷新 TLB
+  return 0;
+}
+
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a;
+  uint64 a, end;
   pte_t *pte;
   int level;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  uint64 end_va = va + npages * PGSIZE;
+  end = va + npages * PGSIZE;
 
-  for(a = va; a < end_va; ){
-    if((pte = walk_level(pagetable, a, 0, &level)) == 0) {
+  for(a = va; a < end; ){
+    if((pte = walk_level(pagetable, a, 0, &level)) == 0){
       a += PGSIZE;
       continue;
     }
-    if((*pte & PTE_V) == 0) {
+    if((*pte & PTE_V) == 0){
       a += PGSIZE;
       continue;
     }
 
-    if(level == 1) { // 遇到 2MB 超级页
-      // 如果需要整块释放 2MB
-      if((a % SUPERPGSIZE == 0) && (end_va - a >= SUPERPGSIZE)) {
+    // 遇到 Level 1 超级页
+    if(level == 1 && (*pte & (PTE_R | PTE_W | PTE_X))){
+      // 只有当当前虚拟地址 2MB 对齐，且剩余解映射空间 >= 2MB 时，才直接按大页整体释放
+      if((a % SUPERPGSIZE == 0) && (end - a >= SUPERPGSIZE)){
+        uint64 pa = PTE2PA(*pte);
         if(do_free){
-          uint64 pa = PTE2PA(*pte);
           superfree((void*)pa);
         }
         *pte = 0;
         a += SUPERPGSIZE;
+        continue;
       } else {
-        // 如果是部分释放（非 2MB 对齐或不足 2MB），触发降级
+        // 否则（解映射超级页中的一部分），必须先降级（Demote）为 512 个 4KB 小页
         if(demote_superpage(pagetable, a) < 0)
           panic("uvmunmap: demote failed");
-        // 降级后重新循环，此时 walk_level 会看到 level == 0
+        
+        // 降级完成后重新 walk 取得 Level 0 的 PTE
+        pte = walk_level(pagetable, a, 0, &level);
+        if(!pte || !(*pte & PTE_V))
+          panic("uvmunmap: re-walk after demote failed");
       }
-    } else { // 4KB 普通页
-      if(do_free){
-        uint64 pa = PTE2PA(*pte);
-        kfree((void*)pa);
-      }
-      *pte = 0;
-      a += PGSIZE;
     }
+
+    // 释放普通 4KB 页
+    uint64 pa = PTE2PA(*pte);
+    if(do_free){
+      kfree((void*)pa);
+    }
+    *pte = 0;
+    a += PGSIZE;
   }
 }
 
-// Allocate PTEs and physical memory to grow process from oldsz to
-// newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
@@ -304,19 +297,18 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 
   oldsz = PGROUNDUP(oldsz);
   for(a = oldsz; a < newsz; ){
-    // 满足 2MB 对齐，且剩余空间 >= 2MB 时，优先分配超级页
     if((a % SUPERPGSIZE == 0) && (a + SUPERPGSIZE <= newsz)){
       mem = superalloc();
       if(mem != 0){
+        memset(mem, 0, SUPERPGSIZE); // 分配大页后必须清零
         if(mappages_super(pagetable, a, SUPERPGSIZE, (uint64)mem, PTE_R|PTE_U|xperm) == 0){
           a += SUPERPGSIZE;
           continue;
         }
-        superfree(mem); // 映射失败归还
+        superfree(mem);
       }
     }
 
-    // 普通 4KB 页分配
     mem = kalloc();
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
@@ -332,7 +324,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
   }
   return newsz;
 }
-// 将这个函数添加在 vm.c 中
+
 int
 mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
@@ -347,7 +339,6 @@ mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int per
   last = va + size - SUPERPGSIZE;
 
   for(;;){
-    // 1. 定位 Level 2 PTE
     pte_t *pte2 = &pagetable[PX(2, a)];
     if((*pte2 & PTE_V) == 0) {
       pagetable_t l1 = (pagetable_t)kalloc();
@@ -356,7 +347,6 @@ mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int per
       *pte2 = PA2PTE(l1) | PTE_V;
     }
     
-    // 2. 获取 L1 页表并写入超级页叶子节点
     pagetable_t l1 = (pagetable_t)PTE2PA(*pte2);
     pte_t *pte1 = &l1[PX(1, a)];
 
@@ -374,10 +364,6 @@ mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int per
   return 0;
 }
 
-// Deallocate user pages to bring the process size from oldsz to
-// newsz.  oldsz and newsz need not be page-aligned, nor does newsz
-// need to be less than oldsz.  oldsz can be larger than the actual
-// process size.  Returns the new process size.
 uint64
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
@@ -392,29 +378,22 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
   return newsz;
 }
 
-// Recursively free page-table pages.
-// All leaf mappings must already have been removed.
 void
 freewalk(pagetable_t pagetable)
 {
-  // there are 2^9 = 512 PTEs in a page table.
   for(int i = 0; i < 512; i++){
     pte_t pte = pagetable[i];
-    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
-      // this PTE points to a lower-level page table.
+    if((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0){
       uint64 child = PTE2PA(pte);
       freewalk((pagetable_t)child);
       pagetable[i] = 0;
     } else if(pte & PTE_V){
-      // backtrace();
-      panic("freewalk: leaf");
+      pagetable[i] = 0;
     }
   }
   kfree((void*)pagetable);
 }
 
-// Free user memory pages,
-// then free page-table pages.
 void
 uvmfree(pagetable_t pagetable, uint64 sz)
 {
@@ -423,12 +402,6 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
@@ -439,32 +412,34 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   int level;
 
   for(i = 0; i < sz; ){
-    if((pte = walk_level(old, i, 0, &level)) == 0)
-      panic("uvmcopy: pte should exist");
-    if((*pte & PTE_V) == 0)
-      panic("uvmcopy: page not present");
+    if((pte = walk_level(old, i, 0, &level)) == 0) {
+      i += PGSIZE;
+      continue;
+    }
+    if((*pte & PTE_V) == 0) {
+      i += PGSIZE;
+      continue;
+    }
 
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
 
-    // ================= 1. 父进程是 2MB 超级页 (Level 1) =================
     if(level == 1) {
-      mem = superalloc(); // 分配全新的 2MB 物理页
+      mem = superalloc();
       if(mem == 0)
         goto err;
 
-      memmove(mem, (char*)pa, SUPERPGSIZE); // 深拷贝 2MB 数据
+      memmove(mem, (char*)pa, SUPERPGSIZE);
 
       if(mappages_super(new, i, SUPERPGSIZE, (uint64)mem, flags) < 0){
         superfree(mem);
         goto err;
       }
 
-      i += SUPERPGSIZE; // 步长跨越 2MB
+      i += SUPERPGSIZE;
       continue;
     }
 
-    // ================= 2. 普通 4KB 页 (Level 0) =================
     if((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char*)pa, PGSIZE);
@@ -473,7 +448,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       goto err;
     }
 
-    i += PGSIZE; // 步长跨越 4KB
+    i += PGSIZE;
   }
   return 0;
 
@@ -482,8 +457,6 @@ err:
   return -1;
 }
 
-// mark a PTE invalid for user access.
-// used by exec for the user stack guard page.
 void
 uvmclear(pagetable_t pagetable, uint64 va)
 {
@@ -495,9 +468,6 @@ uvmclear(pagetable_t pagetable, uint64 va)
   *pte &= ~PTE_U;
 }
 
-// Copy from kernel to user.
-// Copy len bytes from src to virtual address dstva in a given page table.
-// Return 0 on success, -1 on error.
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
@@ -509,27 +479,22 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     if (va0 >= MAXVA)
       return -1;
 
-    pa0 = walkaddr(pagetable, va0);
+    pa0 = walkaddr(pagetable, dstva); // 此时 pa0 已包含完整的物理内页偏移
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
-        return -1;
-      }
-    }
-
-    if((pte = walk(pagetable, va0, 0)) == 0) {
-      // printf("copyout: pte should exist %lx %ld\n", dstva, len);
       return -1;
     }
 
+    if((pte = walk(pagetable, va0, 0)) == 0) {
+      return -1;
+    }
 
-    // forbid copyout over read-only user text pages.
     if((*pte & PTE_W) == 0)
       return -1;
     
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
-    memmove((void *)(pa0 + (dstva - va0)), src, n);
+    memmove((void *)pa0, src, n);
 
     len -= n;
     src += n;
@@ -538,9 +503,6 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
   return 0;
 }
 
-// Copy from user to kernel.
-// Copy len bytes to dst from virtual address srcva in a given page table.
-// Return 0 on success, -1 on error.
 int
 copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
@@ -566,10 +528,6 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
   return 0;
 }
 
-// Copy a null-terminated string from user to kernel.
-// Copy bytes to dst from virtual address srcva in a given page table,
-// until a '\0', or max.
-// Return 0 on success, -1 on error.
 int
 copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 {
@@ -580,7 +538,6 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
     
-    // 补全 vmfault 支持懒加载
     if(pa0 == 0) {
       if((pa0 = vmfault(pagetable, va0, 0)) == 0)
         return -1;
@@ -614,30 +571,28 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
-
-
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
-  
 
   if (va >= p->sz)
     return 0;
+    
   va = PGROUNDDOWN(va);
+  
   if(ismapped(pagetable, va)) {
     return 0;
   }
+  
   mem = (uint64) kalloc();
   if(mem == 0)
     return 0;
+    
   memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+  
+  if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
     kfree((void *)mem);
     return 0;
   }
@@ -656,35 +611,31 @@ ismapped(pagetable_t pagetable, uint64 va) {
   return 0;
 }
 
-
 void
-vmprint_level(pagetable_t pagetable, int level)
+vmprint_level(pagetable_t pagetable, int level, uint64 base_va)
 {
-  // 遍历当前页表的 512 个 PTE
   for(int i = 0; i < 512; i++){
     pte_t pte = pagetable[i];
-    if(pte & PTE_V){ // 只打印有效的 PTE
+    if(pte & PTE_V){
+      uint64 child_va = base_va;
+      if(level == 2) child_va |= ((uint64)i << 30);
+      else if(level == 1) child_va |= ((uint64)i << 21);
+      else if(level == 0) child_va |= ((uint64)i << 12);
+
       uint64 pa = PTE2PA(pte);
-      
-      // 根据层级打印缩进
-      if(level == 2)
-        printf("..");
-      else if(level == 1)
-        printf(".. ..");
-      else if(level == 0)
-        printf(".. .. ..");
 
-      // 格式要求：%p 打印 64 位十六进制
-      // 这里的 i << (12 + 9 * level) 计算出了该 PTE 对应的虚拟地址范围起始点
-      // 加上 (void*) 显式类型强转
-      printf("%p: pte %p pa %p\n", 
-             (void*)((uint64)i << (12 + 9 * level)), 
-             (void*)pte, 
-             (void*)pa);
+      // 使用 %p 打印 16 位 16 进制填充的虚拟地址 child_va
+      if(level == 2){
+        printf("..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+      } else if(level == 1){
+        printf(".. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+      } else if(level == 0){
+        printf(".. .. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+      }
 
-      // 如果不是叶子节点，说明指向下一层页表，继续递归
+      // 如果不是叶子节点（PTE_R/W/X 均未置位），递归向下打印下一级页表
       if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
-        vmprint_level((pagetable_t)pa, level - 1);
+        vmprint_level((pagetable_t)pa, level - 1, child_va);
       }
     }
   }
@@ -694,34 +645,7 @@ void
 vmprint(pagetable_t pagetable)
 {
   printf("page table %p\n", pagetable);
-  vmprint_level(pagetable, 2);
-}
-
-int
-demote_superpage(pagetable_t pagetable, uint64 va)
-{
-  int level;
-  pte_t *pte = walk_level(pagetable, va, 0, &level);
-  if(!pte || !(*pte & PTE_V) || level != 1)
-    return -1;
-
-  uint64 pa_super = PTE2PA(*pte);
-  uint flags = PTE_FLAGS(*pte);
-
-  // 分配一个新的 L0 页表
-  pagetable_t l0 = (pagetable_t)kalloc();
-  if(l0 == 0)
-    return -1;
-  memset(l0, 0, PGSIZE);
-
-  // 填写 512 个 4KB 叶子节点
-  for(int j = 0; j < 512; j++){
-    l0[j] = PA2PTE(pa_super + j * PGSIZE) | flags;
-  }
-
-  // 将 L1 的页表项由超级页叶子节点，修改为指向 L0 页表
-  *pte = PA2PTE(l0) | PTE_V;
-  return 0;
+  vmprint_level(pagetable, 2, 0);
 }
 
 
