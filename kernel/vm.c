@@ -624,16 +624,16 @@ vmprint_level(pagetable_t pagetable, int level, uint64 base_va)
 
       uint64 pa = PTE2PA(pte);
 
-      // 使用 %p 打印 16 位 16 进制填充的虚拟地址 child_va
+      // 注意：".." 前面增加了一个空格 " .."
       if(level == 2){
-        printf("..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+        printf(" ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
       } else if(level == 1){
-        printf(".. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+        printf(" .. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
       } else if(level == 0){
-        printf(".. .. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
+        printf(" .. .. ..%p: pte %p pa %p\n", (void*)child_va, (void*)pte, (void*)pa);
       }
 
-      // 如果不是叶子节点（PTE_R/W/X 均未置位），递归向下打印下一级页表
+      // 非叶子节点继续递归下查
       if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
         vmprint_level((pagetable_t)pa, level - 1, child_va);
       }
